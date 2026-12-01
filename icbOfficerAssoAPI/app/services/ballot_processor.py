@@ -29,7 +29,7 @@ from app.config import settings
 from app.models import Ballot, Candidate, Election, Position, Vote
 from app.models.ballot import BallotStatus
 from app.services.events import notifier
-from app.services.ocr_service import SUPPORTED_SUFFIXES, PageResult, ocr_service
+from app.services.ocr_service import CANCELLED_NOTE, SUPPORTED_SUFFIXES, PageResult, apply_post_rules, ocr_service
 from app.services.vote_counter import vote_counter
 from app.utils import audit, paper_number
 from app.utils.time import utcnow
@@ -187,29 +187,35 @@ class BallotProcessor:
     async def _store_page(self, db: AsyncSession, ballot: Ballot, page: PageResult, max_by_position: dict[int, int]) -> None:
         """Insert votes for one page and apply the validation rules."""
         warnings = list(page.warnings)
+        # The rules of the ballot entry system (ocr_service.apply_post_rules): every marked
+        # box is a vote, clear or not, unless the post has more marked boxes than seats -
+        # then all its marks are invalid (rule ka).  A box scribbled out by the voter is not
+        # a mark when the post has other marks; a dot, a stain, ink beside a box is not a mark.
+        over_voted = apply_post_rules(page.marks, max_by_position)
         marks_by_position: dict[int, list] = {}
-        void_marks = 0
+        unclear_marks = 0
+        left_out = 0
         for mark in page.marks:
+            if mark.cancelled or mark.ignored:
+                left_out += 1
+                what = CANCELLED_NOTE if mark.cancelled else f"{mark.ignored}: not a mark"
+                warnings.append(f"Candidate {mark.candidate_id}: {what}")
             if mark.is_marked:
                 marks_by_position.setdefault(mark.position_id, []).append(mark)
-                if mark.void_reason:
-                    void_marks += 1
-                    warnings.append(f"Candidate {mark.candidate_id}: {mark.void_reason}")
-                elif mark.kind == "faint":
-                    warnings.append(f"Candidate {mark.candidate_id}: unclear mark in the box (counted when it is the only mark for the post)")
-
-        # Rule (ka): one mark per candidate, at most `max_selections` per post.
-        # Every box the voter touched counts towards the limit: a clear mark, an unclear
-        # one, and one that is void by rules (kha)/(ga).  A voter who touched both boxes of
-        # a post has not voted for it; a single mark, however unclear, is their vote.
-        over_voted: set[int] = set()
-        for position_id, marks in marks_by_position.items():
-            if len(marks) > max_by_position.get(position_id, 1):
-                over_voted.add(position_id)
-                warnings.append(
-                    f"Rule (ka): position {position_id} has {len(marks)} marks but only "
-                    f"{max_by_position.get(position_id, 1)} allowed (votes not counted)"
-                )
+                if mark.unclear and not mark.void_reason:
+                    unclear_marks += 1
+                    warnings.append(
+                        f"Candidate {mark.candidate_id}: unclear mark ({mark.unclear}) - counted, "
+                        "the post has no more marked boxes than allowed"
+                    )
+        for position_id in over_voted:
+            marks = marks_by_position[position_id]
+            unclear = sum(1 for m in marks if m.unclear)
+            warnings.append(
+                f"Rule (ka): position {position_id} has {len(marks)} marks"
+                + (f" ({unclear} unclear)" if unclear else "")
+                + f" but only {max_by_position.get(position_id, 1)} allowed (votes not counted)"
+            )
 
         low_confidence = any(
             m.confidence < settings.LOW_CONFIDENCE_THRESHOLD for m in page.marks if m.box is not None
@@ -219,8 +225,6 @@ class BallotProcessor:
         for position_id, marks in marks_by_position.items():
             for mark in marks:
                 reason = mark.void_reason
-                if reason is None and position_id in over_voted:
-                    reason = "Rule (ka): more marks than allowed for this post"
                 db.add(Vote(
                     ballot_id=ballot.id,
                     candidate_id=mark.candidate_id,
@@ -240,7 +244,7 @@ class BallotProcessor:
         ballot.printed_paper_no = await asyncio.to_thread(paper_number.read_paper_no, page.image)
         number_flag = self._check_file_number(ballot, warnings)
         number_flag = await self._check_issued_number(db, ballot, warnings) or number_flag
-        needs_review = (not page.layout_ok) or bool(over_voted) or low_confidence or void_marks > 0 or number_flag
+        needs_review = (not page.layout_ok) or bool(over_voted) or low_confidence or unclear_marks > 0 or left_out > 0 or number_flag
         ballot.status = BallotStatus.NEEDS_REVIEW if needs_review else BallotStatus.PROCESSED
         ballot.total_votes_extracted = counted
         ballot.boxes_detected = page.boxes_detected

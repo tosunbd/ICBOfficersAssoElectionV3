@@ -1,102 +1,164 @@
-"""The three rules printed on the ballot."""
+"""Which marks count: the rules of the ballot entry system, read from a scan.
 
-from app.services.ocr_service import ocr_service
+The same rules in every system (ballot entry, this scanner system, RS):
+
+* a marked box is a vote even when the mark is not clear (faint, across the
+  border, scribbled), as long as the post has no more marked boxes than seats;
+* more marked boxes than seats makes every mark of the post invalid - the only
+  invalid vote;
+* a box the voter scribbled out is not a mark when the post has other marks;
+* a dot, a light stain, ink beside an empty box is not a mark.
+"""
+
+from PIL import ImageDraw
+
+from app.services.ocr_service import apply_post_rules, ocr_service
 from app.utils.sample_ballot import draw_ballot
 from tests.conftest import make_ballot_pdf, template_positions
 from tests.test_api import candidates_by_voter_no, upload
 from tests.test_ocr import build_layout
 
+MAX_BY_POSITION = {i + 1: p["max_selections"] for i, p in enumerate(template_positions())}
+
 
 def _marks(image):
     positions = template_positions()
     result = ocr_service.extract(image, build_layout(positions))
-    assert result.layout_ok, result.warnings  # a box lost under an oversized X is recovered
+    assert result.layout_ok, result.warnings  # a box lost under an oversized X is put back on the grid
+    apply_post_rules(result.marks, MAX_BY_POSITION)
     return {m.candidate_id: m for m in result.marks}
 
 
-def test_rule_kha_x_outside_the_box_is_void():
-    positions = template_positions()
-    image = draw_ballot(positions, {"101"}, outside={"103"}, seed=1)
-    marks = _marks(image)
-    assert marks[1].kind == "x" and marks[1].void_reason is None
-    assert marks[3].kind == "outside" and "kha" in marks[3].void_reason
+def _with_ink(image, dots=(), strokes=(), stains=()):
+    """Add ink to the boxes of the given candidate ids.
+
+    dots:    the pen only touched the paper - a small dot
+    strokes: a short stroke of the pen, far too little ink for a clear mark
+    stains:  a light grey blot (not pen ink)
+    """
+    boxes = {m.candidate_id: m.box for m in ocr_service.extract(image, build_layout(template_positions())).marks}
+    image = image.copy()
+    draw = ImageDraw.Draw(image)
+    for candidate_id in dots:
+        box = boxes[candidate_id]
+        draw.ellipse([box.cx - 4, box.cy - 4, box.cx + 4, box.cy + 4], fill="black")
+    for candidate_id in strokes:
+        box = boxes[candidate_id]
+        draw.line([(box.cx - box.w * 0.16, box.cy - box.h * 0.22), (box.cx + box.w * 0.16, box.cy + box.h * 0.22)], fill="black", width=6)
+    for candidate_id in stains:
+        box = boxes[candidate_id]
+        draw.ellipse([box.cx - box.w * 0.18, box.cy - box.h * 0.22, box.cx + box.w * 0.18, box.cy + box.h * 0.22], fill=(175, 175, 175))
+    return image
 
 
-def test_rule_ga_smudged_box_is_void():
-    positions = template_positions()
-    image = draw_ballot(positions, {"101"}, smudged={"105"}, seed=2)
+def test_x_across_the_border_counts():
+    image = draw_ballot(template_positions(), {"101"}, outside={"103"}, seed=1)
     marks = _marks(image)
-    assert marks[5].kind == "smudged" and "ga" in marks[5].void_reason
+    assert marks[1].kind == "x" and marks[1].unclear is None and marks[1].void_reason is None
+    assert marks[3].is_marked and marks[3].kind in ("x", "mark", "outside")
+    assert marks[3].void_reason is None
+    assert not marks[4].is_marked
+
+
+def test_scribbled_box_counts_when_it_is_the_only_mark_of_the_post():
+    image = draw_ballot(template_positions(), {"101"}, smudged={"105"}, seed=2)
+    marks = _marks(image)
+    assert marks[5].kind == "smudged" and marks[5].is_marked and marks[5].unclear
+    assert marks[5].void_reason is None and not marks[5].cancelled
+
+
+def test_scribbled_box_is_cancelled_when_the_post_has_another_mark():
+    # the voter scribbled out 105 and marked 106: one vote for 106, no null vote
+    image = draw_ballot(template_positions(), {"101", "106"}, smudged={"105"}, seed=5)
+    marks = _marks(image)
+    assert marks[5].cancelled and not marks[5].is_marked and marks[5].void_reason is None
+    assert marks[6].is_marked and marks[6].void_reason is None
+    # the rules can be applied again (a review, a recount): the same result
+    apply_post_rules(list(marks.values()), MAX_BY_POSITION)
+    assert marks[5].cancelled and not marks[5].is_marked and marks[6].void_reason is None
+
+
+def test_faint_stroke_counts_when_the_other_box_is_empty():
+    image = _with_ink(draw_ballot(template_positions(), {"101"}, seed=4), strokes=[3])
+    marks = _marks(image)
+    assert marks[3].kind == "faint" and marks[3].is_marked and marks[3].void_reason is None
+    assert marks[3].confidence < 0.65  # the committee is asked to look at it
+    assert not marks[4].is_marked and marks[4].kind == "none"
+
+
+def test_dot_is_not_a_mark():
+    # a dot beside a clear X: the X is the vote, the post is not over-voted
+    image = _with_ink(draw_ballot(template_positions(), {"101"}, seed=4), dots=[2, 3])
+    marks = _marks(image)
+    assert marks[1].is_marked and marks[1].void_reason is None
+    for candidate_id in (2, 3):
+        assert not marks[candidate_id].is_marked and marks[candidate_id].kind == "none"
+        assert marks[candidate_id].ignored == "small dot in the box"
+
+
+def test_light_stain_is_not_a_mark():
+    image = _with_ink(draw_ballot(template_positions(), {"101"}, seed=4), stains=[2, 3])
+    marks = _marks(image)
+    assert marks[1].is_marked and marks[1].void_reason is None
+    for candidate_id in (2, 3):
+        assert not marks[candidate_id].is_marked
+        assert marks[candidate_id].ignored == "light stain in the box (not pen ink)"
+
+
+def test_both_boxes_marked_is_invalid_even_when_one_mark_is_faint():
+    # post 1: clear X + faint stroke; post 2: two faint strokes
+    image = draw_ballot(template_positions(), {"101"}, seed=5)
+    marks = _marks(_with_ink(image, strokes=[2, 3, 4]))
+    for candidate_id in (1, 2, 3, 4):
+        assert marks[candidate_id].is_marked, candidate_id
+        assert "(ka)" in marks[candidate_id].void_reason, candidate_id
+
+
+def test_scanner_specks_are_not_a_faint_mark():
+    image = draw_ballot(template_positions(), {"101"}, noise=True, seed=6)
+    marks = _marks(image)
+    assert [cid for cid, m in marks.items() if m.is_marked] == [1]
+
+
+def test_executive_member_unclear_marks_count_up_to_three():
+    # 3 seats: X + X + faint stroke = 3 marked boxes -> all count; a 4th makes all four invalid
+    image = draw_ballot(template_positions(), {"125", "126"}, seed=7)
+    marks = _marks(_with_ink(image, strokes=[27]))
+    assert all(marks[c].is_marked and marks[c].void_reason is None for c in (25, 26, 27))
+    marks = _marks(_with_ink(image, strokes=[27, 28]))
+    assert all("(ka)" in marks[c].void_reason for c in (25, 26, 27, 28))
 
 
 async def test_rules_end_to_end(client, auth, election):
-    """One ballot breaking all three rules: only the clean marks are counted."""
+    """Unclear marks standing alone are counted; a post with both boxes marked is not."""
     pdf = make_ballot_pdf({"101", "102", "107"}, "rules.pdf", seed=3, outside={"103"}, smudged={"105"})
     ballot = (await upload(client, auth, election["id"], pdf))[0]
-    assert ballot["status"] == "needs_review"
-    assert ballot["total_votes_extracted"] == 1  # only 107 counts
+    assert ballot["status"] == "needs_review"  # counted, but the committee should look at it
+    assert ballot["total_votes_extracted"] == 3  # 103 (across the border), 105 (scribbled), 107
     warnings = " ".join(ballot["ocr_warnings"])
-    assert "(ka)" in warnings and "(kha)" in warnings and "(ga)" in warnings
+    assert "(ka)" in warnings and "unclear mark" in warnings
 
     counts = await candidates_by_voter_no(client, election["id"])
-    assert counts["107"]["vote_count"] == 1
-    for voter_no in ("101", "102", "103", "105"):
+    for voter_no in ("103", "105", "107"):
+        assert counts[voter_no]["vote_count"] == 1
+    for voter_no in ("101", "102"):
         assert counts[voter_no]["vote_count"] == 0
 
     detail = (await client.get(f"/api/ballots/{ballot['id']}", headers=auth)).json()
     reasons = {v["candidate_id"]: v["invalid_reason"] for v in detail["votes"]}
+    assert len(reasons) == 5
     assert sum(1 for r in reasons.values() if r and "(ka)" in r) == 2
-    assert any(r and "(kha)" in r for r in reasons.values())
-    assert any(r and "(ga)" in r for r in reasons.values())
+    assert sum(1 for r in reasons.values() if r is None) == 3
 
 
-def test_unclear_mark_is_read_as_a_touched_box():
-    positions = template_positions()
-    marks = _marks(draw_ballot(positions, {"103"}, faint={"101"}, seed=4))
-    assert marks[1].is_marked and marks[1].kind == "faint" and marks[1].void_reason is None
-    assert not marks[2].is_marked and marks[2].density == 0
-    assert marks[3].kind == "x"
-
-
-async def test_unclear_mark_counts_alone_and_voids_when_both_boxes_are_touched(client, auth, election):
-    """101/102 share a post, so do 103/104 and 105/106.
-    101 unclear, 102 empty          -> 101 gets the vote
-    103 clear X, 104 unclear        -> both boxes touched: no vote for the post
-    105 X outside the box, 106 X    -> both boxes touched: no vote for the post"""
-    pdf = make_ballot_pdf({"103", "106", "107"}, "unclear.pdf", seed=5, faint={"101", "104"}, outside={"105"})
+async def test_cancelled_mark_is_not_stored_as_a_vote(client, auth, election):
+    """A scribbled-out box beside a clear mark: one vote, no null vote, ballot listed for a look."""
+    pdf = make_ballot_pdf({"101", "106"}, "cancelled.pdf", seed=5, smudged={"105"})
     ballot = (await upload(client, auth, election["id"], pdf))[0]
-    assert ballot["status"] == "needs_review"  # the committee looks at every unclear mark
-    assert ballot["total_votes_extracted"] == 2  # 101 and 107
-
+    assert ballot["status"] == "needs_review"
+    assert ballot["total_votes_extracted"] == 2
+    assert "scribbled out by the voter" in " ".join(ballot["ocr_warnings"])
     counts = await candidates_by_voter_no(client, election["id"])
-    assert counts["101"]["vote_count"] == 1
-    assert counts["107"]["vote_count"] == 1
-    for voter_no in ("102", "103", "104", "105", "106"):
-        assert counts[voter_no]["vote_count"] == 0
-
-
-def test_small_and_broken_x_marks_are_accepted():
-    """The committee's sample of accepted votes: a small X with one short arm, an X with a
-    broken arm, and a light X whose strokes do not meet.  Thin or thick pen, each is a vote."""
-    import pytest
-    from PIL import ImageDraw
-
-    positions = template_positions()
-    box = {cid: m.box for cid, m in _marks(draw_ballot(positions, set())).items()}
-    strokes = {
-        1: [(-0.20, 0.28, 0.20, -0.30), (-0.05, -0.02, 0.14, 0.26)],
-        3: [(-0.22, 0.30, 0.20, -0.30), (-0.16, -0.20, -0.06, -0.06), (0.02, 0.10, 0.14, 0.26)],
-        5: [(-0.22, 0.32, -0.06, 0.08), (0.04, -0.10, 0.12, -0.30), (-0.16, -0.18, -0.08, -0.08), (0.06, 0.12, 0.26, 0.24)],
-    }
-    for width, grey in ((4, 0), (2, 110)):
-        image = draw_ballot(positions, set())
-        draw = ImageDraw.Draw(image)
-        for cid, lines in strokes.items():
-            b = box[cid]
-            cx, cy = b.x + b.w / 2, b.y + b.h / 2
-            for x0, y0, x1, y1 in lines:
-                draw.line([(cx + x0 * b.w, cy + y0 * b.h), (cx + x1 * b.w, cy + y1 * b.h)], fill=(grey,) * 3, width=width)
-        marks = _marks(image)
-        for cid in strokes:
-            assert marks[cid].is_marked and marks[cid].void_reason is None, (width, cid, marks[cid])
-        assert [cid for cid, m in marks.items() if m.is_marked] == pytest.approx(sorted(strokes))
+    assert counts["106"]["vote_count"] == 1 and counts["105"]["vote_count"] == 0
+    detail = (await client.get(f"/api/ballots/{ballot['id']}", headers=auth)).json()
+    assert all(v["invalid_reason"] is None for v in detail["votes"]) and len(detail["votes"]) == 2

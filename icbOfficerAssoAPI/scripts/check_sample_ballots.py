@@ -3,8 +3,8 @@ r"""Read a sample-ballot folder with the counting engine and compare with its an
     .venv\Scripts\python scripts\check_sample_ballots.py ["..\Sample Ballots\24-11-2026"]
 
 No database is used: the candidate layout comes from the folder's
-candidates.csv, and the ballot rules (ka/kha/ga) are applied exactly like
-`BallotProcessor._store_page` does.  Prints one line per ballot and exits
+candidates.csv, and the same rule as `BallotProcessor._store_page` is applied
+(`apply_post_rules`: a touched box counts unless the post is over-voted).  Prints one line per ballot and exits
 with status 1 if any mark differs from the answer key.
 """
 
@@ -19,7 +19,7 @@ API_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(API_DIR))
 
 from app.routers.elections import DEFAULT_POSITIONS  # noqa: E402
-from app.services.ocr_service import ocr_service  # noqa: E402
+from app.services.ocr_service import apply_post_rules, ocr_service  # noqa: E402
 from app.utils.paper_number import file_paper_no, read_paper_no, same_paper  # noqa: E402
 
 DEFAULT_DIR = API_DIR.parent / "Sample Ballots" / "24-11-2026"
@@ -46,21 +46,11 @@ def build_layout(folder: Path) -> tuple[list[dict], dict[int, int]]:
 
 def read_ballot(path: Path, layout, max_by_post) -> tuple[dict[int, str], object, str | None]:
     page = ocr_service.process_file(path, layout)[0]
-    by_post = defaultdict(list)
-    for m in page.marks:
-        if m.is_marked:
-            by_post[m.position_id].append(m)
-    result: dict[int, str] = {}
-    for post, marks in by_post.items():
-        # every touched box counts towards the limit (clear, unclear or void), as in _store_page
-        over = len(marks) > max_by_post[post]
-        for m in marks:
-            if m.void_reason:
-                result[m.candidate_id] = "VOID " + m.void_reason.split(":")[0].replace("Rule ", "")
-            elif over:
-                result[m.candidate_id] = "VOID (ka)"
-            else:
-                result[m.candidate_id] = "counted"
+    apply_post_rules(page.marks, max_by_post)
+    result = {
+        m.candidate_id: "VOID (ka)" if m.void_reason else "counted"
+        for m in page.marks if m.is_marked
+    }
     return result, page, read_paper_no(page.image)
 
 

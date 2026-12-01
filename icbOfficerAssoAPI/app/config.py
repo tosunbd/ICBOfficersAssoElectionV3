@@ -64,18 +64,23 @@ class Settings(BaseSettings):
     # --- Mark detection ---------------------------------------------------
     OCR_DPI: int = 200                  # render resolution for PDF pages
     BALLOT_COLUMNS: int = 2             # candidates printed side by side per row
-    MARK_THRESHOLD: float = 0.06        # ink ratio inside a box that counts as "marked"
-    # A box with less ink than MARK_THRESHOLD has still been touched when one single patch
-    # of ink (a dot, a light stroke) covers at least this share of it; scanner specks are
-    # far smaller.  A touched box is a mark: counted when it is the only one for its
-    # post, and it voids the post when another box of the post is marked too.
-    FAINT_MARK_THRESHOLD: float = 0.008
+    # ---- How a box is read (the same values in every system and in RS/rs_engine/settings.py;
+    # checked against the 450 ballots of the 2026 election as entered by the Election
+    # Commissioners).  A box is marked when a pen left a stroke inside it.
+    MARK_THRESHOLD: float = 0.06        # ink ratio inside a box that counts as a clear mark
+    # Less ink than MARK_THRESHOLD is still a (faint) mark when one connected stroke covers
+    # this share of the box.  Smaller = a dot, not a mark.
+    FAINT_MARK_THRESHOLD: float = 0.02
+    # Share of a box that must be as dark as pen ink.  Less = a stain or a shadow, not a mark.
+    PEN_INK_THRESHOLD: float = 0.015
     LOW_CONFIDENCE_THRESHOLD: float = 0.65  # below this the ballot is flagged for review
-    # Ballot rules (printed on the paper):
-    #  (kha) the X must stay inside the box  -> ink around the box voids the vote
-    #  (ga)  a rubbed / scribbled mark is void -> a box that is mostly ink is void
-    OUTSIDE_INK_THRESHOLD: float = 0.04  # ink ratio in the ring around a box that counts as 'outside'
-    SMUDGE_THRESHOLD: float = 0.55       # ink ratio inside a box that counts as smudged / blacked out
+    # A mark that is not clear is still a vote; only more marked boxes than the post allows
+    # makes its votes invalid.
+    OUTSIDE_INK_THRESHOLD: float = 0.04  # ink ratio in the ring around a marked box: the mark crosses the border
+    SMUDGE_THRESHOLD: float = 0.55       # ink ratio inside a box that counts as rubbed / scribbled over
+    # A solid mass of ink over this share of a box = scribbled out by the voter: not a mark
+    # when the post has other marks.
+    SCRIBBLE_THRESHOLD: float = 0.04
     # Ballot paper numbers have 6 digits (000001 ... 000455, the wheels of the numbering
     # machine that stamps them on the papers); numbers are zero-padded to this width
     BALLOT_NUMBER_DIGITS: int = 6
